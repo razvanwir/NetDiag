@@ -38,20 +38,36 @@ netdiag example.com --format json       # machine-readable report
 netdiag example.com --no-ping           # skip ICMP (e.g. blocked network)
 netdiag example.com --insecure          # inspect a bad/self-signed cert
 netdiag example.com --timeout 5         # slower links
+netdiag example.com --no-banner         # hide the ASCII banner
 ```
+
+On an interactive terminal NetDiag shows a small ASCII banner and
+colours the status symbols. Both disappear automatically when the
+output is piped or redirected, with `--format json`, or when the
+`NO_COLOR` environment variable is set, so reports pasted into
+tickets stay clean. On terminals whose encoding cannot represent
+`✓`/`✗`/box-drawing characters, plain ASCII symbols (`+`/`x`/`!`/`-`)
+are used instead.
 
 ### Sample report
 
 ```
+  _  __      __   ___   _
+ / |/ / ___ / /_ / _ \ (_)  ____  ____
+/    / / -_)/ __/ // // / / _ `/ / _ `/
+/_/|_/ \___//__//___//_/   \__,_/ \__, /
+                                  /___/
+  network diagnostics for L1 tickets - v0.1.2
+
 NetDiag report for example.com (2026-12-20T08:40:00+00:00)
-------------------------------------------------------------
-✅ LOCAL  host DESKTOP-01, local IP 192.168.1.50, gateway 192.168.1.1
-✅ DNS    Resolved to 93.184.215.14 in 12.4 ms
-✅ PING   0% packet loss, avg RTT 18 ms
-✅ TCP    80/open (19.2 ms), 443/open (18.7 ms)
-✅ HTTP   HTTP 200 in 142.0 ms, Server: ECS (dcb/7F84)
-✅ TLS    Certificate valid for 210 more day(s), expires Jun 18 23:59:59 2027 GMT
-------------------------------------------------------------
+────────────────────────────────────────────────────────────
+ ✓  LOCAL  ok    host DESKTOP-01, local IP 192.168.1.50, gateway 192.168.1.1
+ ✓  DNS    ok    Resolved to 93.184.215.14 in 12.4 ms
+ ✓  PING   ok    0% packet loss, avg RTT 18 ms
+ ✓  TCP    ok    80/open (19.2 ms), 443/open (18.7 ms)
+ ✓  HTTP   ok    HTTP 200 in 142.0 ms, Server: ECS (dcb/7F84)
+ ✓  TLS    ok    Certificate valid for 210 more day(s), expires Jun 18 23:59:59 2027 GMT
+────────────────────────────────────────────────────────────
 Verdict: OK — all checks passed
 ```
 
@@ -112,8 +128,9 @@ Tests cover port parsing (including the 1024-port cap), target
 validation, ping output parsing (Linux/macOS/Windows formats), DNS
 skip/failure paths, TCP open/closed against a local server, HTTP
 status/redirects/redirect-loops/malformed-redirect handling,
-certificate DER decoding and expiry math, verdict/exit-code logic
-and the JSON report shape.
+certificate DER decoding and expiry math, verdict/exit-code logic,
+the JSON report shape, and banner/colour suppression (piped output,
+JSON, `--no-banner`, `NO_COLOR`) with the ASCII symbol fallback.
 
 ## License
 

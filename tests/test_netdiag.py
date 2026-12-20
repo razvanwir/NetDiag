@@ -1,6 +1,7 @@
 import argparse
 import base64
 import http.server
+import io
 import json
 import os
 import socket
@@ -458,6 +459,159 @@ class RegressionTests(unittest.TestCase):
                       if c["check"] == "http"][0]
         self.assertEqual(http_check["status"], "ok")
         self.assertEqual(report["exit_code"], 0)
+
+
+class _FakeStream:
+    """Writable stream with a controllable isatty()/encoding."""
+
+    def __init__(self, tty=False, encoding="utf-8"):
+        self._buffer = io.StringIO()
+        self._tty = tty
+        self.encoding = encoding
+
+    def write(self, text):
+        return self._buffer.write(text)
+
+    def getvalue(self):
+        return self._buffer.getvalue()
+
+    def isatty(self):
+        return self._tty
+
+
+def _sample_report():
+    checks = [netdiag.result("local", "ok", "host test"),
+              netdiag.result("dns", "skip", "no lookup"),
+              netdiag.result("ping", "warn", "slow"),
+              netdiag.result("tcp", "fail", "closed")]
+    text, code = netdiag.verdict(checks)
+    return {"tool": "netdiag", "version": netdiag.__version__,
+            "target": "127.0.0.1", "timestamp": "2026-12-20T00:00:00+00:00",
+            "checks": checks, "verdict": text, "exit_code": code}
+
+
+class BannerTests(unittest.TestCase):
+    def test_banner_shape(self):
+        banner = netdiag.render_banner()
+        lines = banner.splitlines()
+        self.assertTrue(4 <= len(lines) <= 6, lines)
+        self.assertTrue(banner.isascii())
+        self.assertNotIn("\x1b", banner)
+        self.assertIn(netdiag.__version__, banner)
+
+    def test_shown_on_interactive_text_run(self):
+        self.assertTrue(netdiag.should_show_banner(
+            _FakeStream(tty=True), environ={}))
+
+    def test_suppressed_when_piped(self):
+        self.assertFalse(netdiag.should_show_banner(
+            _FakeStream(tty=False), environ={}))
+
+    def test_suppressed_for_json(self):
+        self.assertFalse(netdiag.should_show_banner(
+            _FakeStream(tty=True), output_format="json", environ={}))
+
+    def test_suppressed_by_no_banner_and_quiet(self):
+        stream = _FakeStream(tty=True)
+        self.assertFalse(netdiag.should_show_banner(
+            stream, no_banner=True, environ={}))
+        self.assertFalse(netdiag.should_show_banner(
+            stream, quiet=True, environ={}))
+
+    def test_suppressed_by_no_color_even_empty(self):
+        stream = _FakeStream(tty=True)
+        for env in ({"NO_COLOR": "1"}, {"NO_COLOR": ""}):
+            self.assertFalse(netdiag.should_show_banner(
+                stream, environ=env), msg=env)
+
+    def test_stream_without_isatty_is_not_interactive(self):
+        self.assertFalse(netdiag.should_show_banner(
+            object(), environ={}))
+
+    def _run_main(self, argv, stream, env=None):
+        # No network: diagnostics are stubbed with a fixed report.
+        with mock.patch.object(netdiag, "run_diagnostics",
+                               return_value=_sample_report()), \
+                mock.patch.object(sys, "stdout", stream), \
+                mock.patch.dict(os.environ, env or {}, clear=True):
+            code = netdiag.main(argv)
+        return code, stream.getvalue()
+
+    def test_main_shows_banner_on_tty(self):
+        code, out = self._run_main(["127.0.0.1"], _FakeStream(tty=True))
+        self.assertEqual(code, 1)  # sample report has a failed check
+        self.assertIn(netdiag._BANNER_LINES[1], out)
+        self.assertIn("NetDiag report for 127.0.0.1", out)
+
+    def test_main_no_banner_flag(self):
+        _, out = self._run_main(["127.0.0.1", "--no-banner"],
+                                _FakeStream(tty=True))
+        self.assertNotIn(netdiag._BANNER_LINES[1], out)
+        self.assertIn("Verdict:", out)
+
+    def test_main_no_banner_when_piped(self):
+        _, out = self._run_main(["127.0.0.1"], _FakeStream(tty=False))
+        self.assertNotIn(netdiag._BANNER_LINES[1], out)
+        self.assertNotIn("\x1b", out)
+
+    def test_main_no_banner_or_colour_with_no_color(self):
+        _, out = self._run_main(["127.0.0.1"], _FakeStream(tty=True),
+                                env={"NO_COLOR": "1"})
+        self.assertNotIn(netdiag._BANNER_LINES[1], out)
+        self.assertNotIn("\x1b", out)
+
+    def test_main_json_is_clean_on_tty(self):
+        code, out = self._run_main(
+            ["127.0.0.1", "--format", "json"], _FakeStream(tty=True))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["tool"], "netdiag")
+        self.assertNotIn("\x1b", out)
+
+
+class TerminalUiTests(unittest.TestCase):
+    def test_colour_only_on_tty_without_no_color(self):
+        self.assertTrue(netdiag._use_color(
+            _FakeStream(tty=True), environ={}))
+        self.assertFalse(netdiag._use_color(
+            _FakeStream(tty=False), environ={}))
+        self.assertFalse(netdiag._use_color(
+            _FakeStream(tty=True), environ={"NO_COLOR": ""}))
+        self.assertFalse(netdiag._use_color(
+            _FakeStream(tty=True), environ={"TERM": "dumb"}))
+
+    def test_unicode_detection_by_encoding(self):
+        self.assertTrue(netdiag._stream_supports_unicode(
+            _FakeStream(encoding="utf-8")))
+        self.assertFalse(netdiag._stream_supports_unicode(
+            _FakeStream(encoding="cp1252")))
+        self.assertFalse(netdiag._stream_supports_unicode(
+            _FakeStream(encoding="no-such-codec")))
+
+    def test_text_report_symbols_and_alignment(self):
+        text = netdiag.format_text(_sample_report())
+        self.assertNotIn("\x1b", text)
+        self.assertIn("─" * 60, text)
+        for symbol, name, status in (("✓", "LOCAL", "ok"),
+                                     ("–", "DNS", "skip"),
+                                     ("!", "PING", "warn"),
+                                     ("✗", "TCP", "fail")):
+            self.assertIn(f" {symbol}  {name:<6} {status:<4}  ", text)
+
+    def test_ascii_fallback_is_pure_ascii(self):
+        text = netdiag.format_text(_sample_report(), ascii_only=True)
+        self.assertTrue(text.isascii(), text)
+        self.assertIn("-" * 60, text)
+        self.assertIn("Verdict: FAIL - problem in: tcp", text)
+        for symbol, name in (("+", "LOCAL"), ("-", "DNS"),
+                             ("!", "PING"), ("x", "TCP")):
+            self.assertIn(f" {symbol}  {name:<6} ", text)
+
+    def test_colour_report_has_escapes_but_same_words(self):
+        text = netdiag.format_text(_sample_report(), color=True)
+        self.assertIn("\x1b[32m✓\x1b[0m", text)
+        self.assertIn("\x1b[31m✗\x1b[0m", text)
+        self.assertIn("Verdict:", text)
+        self.assertIn("FAIL", text)
 
 
 if __name__ == "__main__":

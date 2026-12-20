@@ -13,6 +13,7 @@ import argparse
 import http.client
 import ipaddress
 import json
+import os
 import platform
 import re
 import socket
@@ -23,7 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 # Certificate is flagged as expiring soon below this many days.
 CERT_WARN_DAYS = 30
@@ -670,22 +671,160 @@ def verdict(checks: list[dict]) -> tuple[str, int]:
     return ("OK — all checks passed", 0)
 
 
-_ICONS = {"ok": "✅", "warn": "⚠️", "fail": "❌", "skip": "⏭️"}
+# ------------------------------------------------------------- terminal UI
+#
+# The banner is decoration for a human at a terminal, nothing more:
+# it never appears in piped/redirected output, JSON, --no-banner or
+# NO_COLOR runs, so reports pasted into tickets stay clean. Colour
+# follows the same rule (TTY only, NO_COLOR unset), and the status
+# symbols fall back to plain ASCII when the stream encoding cannot
+# represent them (e.g. a legacy Windows code page).
+
+_BANNER_LINES = (
+    r"  _  __      __   ___   _",
+    r" / |/ / ___ / /_ / _ \ (_)  ____  ____",
+    r"/    / / -_)/ __/ // // / / _ `/ / _ `/",
+    r"/_/|_/ \___//__//___//_/   \__,_/ \__, /",
+    r"                                  /___/",
+)
+
+# status -> (unicode symbol, ASCII fallback, ANSI colour)
+_STATUS_STYLE = {
+    "ok": ("✓", "+", "32"),      # green
+    "warn": ("!", "!", "33"),    # yellow
+    "fail": ("✗", "x", "31"),    # red
+    "skip": ("–", "-", "90"),    # grey
+}
+_RESET = "\x1b[0m"
 
 
-def format_text(report: dict) -> str:
-    lines = [
-        f"NetDiag report for {report['target']} "
-        f"({report['timestamp']})",
-        "-" * 60,
-    ]
+def _is_tty(stream) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    try:
+        return bool(isatty and isatty())
+    except (OSError, ValueError):
+        return False
+
+
+def should_show_banner(stream=None, *, output_format: str = "text",
+                       no_banner: bool = False, quiet: bool = False,
+                       environ=None) -> bool:
+    """Banner only on interactive text runs.
+
+    Suppressed when stdout is piped/redirected, the format is not
+    text (JSON), --no-banner/quiet is set, or NO_COLOR is present in
+    the environment (any value, including empty, per no-color.org).
+    There is no --quiet CLI flag today; the parameter keeps the rule
+    in one place if one is added.
+    """
+    if no_banner or quiet or output_format != "text":
+        return False
+    env = os.environ if environ is None else environ
+    if "NO_COLOR" in env:
+        return False
+    return _is_tty(sys.stdout if stream is None else stream)
+
+
+def _use_color(stream=None, environ=None) -> bool:
+    """Colour only on a TTY with NO_COLOR unset (and TERM != dumb)."""
+    env = os.environ if environ is None else environ
+    if "NO_COLOR" in env or env.get("TERM") == "dumb":
+        return False
+    return _is_tty(sys.stdout if stream is None else stream)
+
+
+def _enable_windows_ansi() -> bool:
+    """Turn on VT escape processing on the Windows console.
+
+    Returns False off Windows or if the console refuses, in which
+    case the caller drops colour instead of printing raw escapes.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+def _stream_supports_unicode(stream=None) -> bool:
+    """Can this stream encode the report's symbols/separators?"""
+    encoding = getattr(
+        sys.stdout if stream is None else stream, "encoding", None)
+    if not encoding:
+        return True  # e.g. StringIO: assume a modern terminal
+    try:
+        "✓✗–─—".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+def render_banner(*, color: bool = False) -> str:
+    """The ASCII banner plus tagline: 6 lines, pure ASCII."""
+    tagline = (f"  network diagnostics for L1 tickets "
+               f"- v{__version__}")
+    if not color:
+        return "\n".join([*_BANNER_LINES, tagline])
+    art = "\n".join(_BANNER_LINES)
+    return (f"\x1b[1;36m{art}{_RESET}\n"
+            f"\x1b[2m{tagline}{_RESET}")
+
+
+def format_text(report: dict, *, color: bool = False,
+                ascii_only: bool = False) -> str:
+    """Plain-text report: aligned check table, paste-safe by default.
+
+    Colour and box-drawing are opt-in via the caller (main decides
+    from the actual stream); the default output has no escapes.
+    With ascii_only, symbols/separators use ASCII fallbacks and any
+    other non-ASCII characters are replaced, so the result always
+    encodes on a legacy code page.
+    """
+    separator = ("-" if ascii_only else "─") * 60
+    header = (f"NetDiag report for {report['target']} "
+              f"({report['timestamp']})")
+    if color:
+        header = f"\x1b[1m{header}{_RESET}"
+    lines = [header, separator]
     for check in report["checks"]:
-        icon = _ICONS.get(check["status"], "?")
-        lines.append(f"{icon} {check['check'].upper():<6} "
-                     f"{check['detail']}")
-    lines.append("-" * 60)
-    lines.append(f"Verdict: {report['verdict']}")
-    return "\n".join(lines)
+        symbol, fallback, colour = _STATUS_STYLE.get(
+            check["status"], ("?", "?", "0"))
+        if ascii_only:
+            symbol = fallback
+        status = check["status"]
+        if color:
+            symbol = f"\x1b[{colour}m{symbol}{_RESET}"
+            status = f"\x1b[{colour}m{status:<4}{_RESET}"
+        else:
+            status = f"{status:<4}"
+        lines.append(f" {symbol}  {check['check'].upper():<6} "
+                     f"{status}  {check['detail']}")
+    lines.append(separator)
+    verdict_line = f"Verdict: {report['verdict']}"
+    if color:
+        statuses = {c["status"] for c in report["checks"]}
+        colour = ("31" if "fail" in statuses else
+                  "33" if "warn" in statuses else "32")
+        verdict_line = f"\x1b[1;{colour}m{verdict_line}{_RESET}"
+    lines.append(verdict_line)
+    text = "\n".join(lines)
+    if ascii_only:
+        # Common punctuation gets a readable fallback (the verdict's
+        # em dash especially); anything else becomes '?'.
+        for unicode_char, ascii_char in (
+                ("—", "-"), ("–", "-"), ("‘", "'"), ("’", "'"),
+                ("“", '"'), ("”", '"'), ("…", "...")):
+            text = text.replace(unicode_char, ascii_char)
+        text = text.encode("ascii", "replace").decode("ascii")
+    return text
 
 
 def run_diagnostics(target: str, ports: list[int], timeout: float,
@@ -753,7 +892,7 @@ def run_diagnostics(target: str, ports: list[int], timeout: float,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="netdiag",
-        description="🩺 Network diagnostic report for L1 support "
+        description="Network diagnostic report for L1 support "
                     "tickets: DNS, ping, TCP, HTTP, TLS, local context.",
     )
     parser.add_argument("target", help="Hostname or IP address to check")
@@ -773,6 +912,11 @@ def main(argv: list[str] | None = None) -> int:
                              "HTTP check")
     parser.add_argument("--no-ping", action="store_true",
                         help="Skip the ICMP ping check")
+    parser.add_argument("--no-banner", action="store_true",
+                        help="Do not show the ASCII banner on "
+                             "interactive runs (it is already hidden "
+                             "when output is piped, JSON, or NO_COLOR "
+                             "is set)")
     parser.add_argument("--version", action="version",
                         version=f"netdiag {__version__}")
     args = parser.parse_args(argv)
@@ -784,6 +928,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Target must be a hostname or IP address "
                      "(no scheme, port or path; use --ports)")
 
+    # Decoration is decided from the real stdout: banner/colour
+    # only for a human at a terminal, never for pipes or JSON.
+    color = args.format == "text" and _use_color(sys.stdout)
+    if color and sys.platform == "win32" \
+            and not _enable_windows_ansi():
+        color = False
+    if should_show_banner(sys.stdout, output_format=args.format,
+                          no_banner=args.no_banner,
+                          quiet=getattr(args, "quiet", False)):
+        print(render_banner(color=color))
+        print()
+
     report = run_diagnostics(
         target, args.ports, args.timeout,
         insecure=args.insecure, do_ping=not args.no_ping,
@@ -791,7 +947,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
-        print(format_text(report))
+        print(format_text(
+            report, color=color,
+            ascii_only=not _stream_supports_unicode(sys.stdout)))
     return report["exit_code"]
 
 
