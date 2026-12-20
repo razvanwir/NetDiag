@@ -1,0 +1,112 @@
+# NetDiag 🩺
+
+> One command, one network diagnostic report you can paste into a ticket.
+
+NetDiag checks a target host the way an L1 support tech would:
+DNS resolution, ping, TCP ports, HTTP/HTTPS, TLS certificate and
+local machine context. Every check reports `ok`, `warn`, `fail` or
+`skip` with a plain-language detail line, and the report ends with a
+single verdict. It is built for the first five minutes of a
+"the internet is broken" ticket, and for clean escalations when the
+problem is not yours to fix.
+
+Standard library only, no dependencies. Python 3.12+.
+
+## Install
+
+```bash
+pipx install git+https://github.com/razvanwir/NetDiag.git
+netdiag example.com
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/razvanwir/NetDiag.git
+cd NetDiag
+python netdiag.py example.com
+```
+
+## Usage
+
+```bash
+netdiag example.com                     # DNS, ping, TCP 80/443, HTTP, TLS
+netdiag 192.168.1.1 --ports 22,80,443   # custom ports
+netdiag server.local --ports 8000-8010  # port ranges work too
+netdiag example.com --format json       # machine-readable report
+netdiag example.com --no-ping           # skip ICMP (e.g. blocked network)
+netdiag example.com --insecure          # inspect a bad/self-signed cert
+netdiag example.com --timeout 5         # slower links
+```
+
+### Sample report
+
+```
+NetDiag report for example.com (2026-12-20T08:40:00+00:00)
+------------------------------------------------------------
+✅ LOCAL  host DESKTOP-01, local IP 192.168.1.50, gateway 192.168.1.1
+✅ DNS    Resolved to 93.184.215.14 in 12.4 ms
+✅ PING   0% packet loss, avg RTT 18 ms
+✅ TCP    80/open (19.2 ms), 443/open (18.7 ms)
+✅ HTTP   HTTP 200 in 142.0 ms, Server: ECS (dcb/7F84)
+✅ TLS    Certificate valid for 210 more day(s), expires Jun 18 23:59:59 2027 GMT
+------------------------------------------------------------
+Verdict: OK — all checks passed
+```
+
+## What each check does
+
+| Check | What it tells you |
+|-------|-------------------|
+| `local` | Your hostname, local IP and default gateway, so the ticket shows where you tested from |
+| `dns` | A/AAAA records and resolution time; a failure here points at DNS, not the server |
+| `ping` | Packet loss and average RTT via the system `ping`; 100% loss means down or ICMP blocked |
+| `tcp` | Per-port state: `open`, `closed` (refused) or `filtered` (timeout), with connect time |
+| `http` | Status code, redirect chain, `Server` header and response time for HTTP/HTTPS |
+| `tls` | Certificate issuer, subject, expiry and days remaining; warns under 30 days, fails if expired |
+
+Notes on behavior:
+
+- The HTTP check runs when port 80 or 443 is open, or when you pass
+  `--http`. HTTPS is preferred when 443 is open.
+- TLS verification is on by default in the HTTP check; `--insecure`
+  skips it so you can still inspect a broken certificate. The `tls`
+  check itself always inspects the presented certificate, including
+  expired or self-signed ones.
+- TCP checks connect to the first resolved address, so a DNS problem
+  shows up once, in the `dns` line, instead of polluting every check.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | No check failed (warnings and skips are allowed) |
+| `1` | At least one check failed |
+| `2` | Usage error (bad target, bad ports, bad timeout) |
+
+That makes NetDiag usable in scripts and monitoring checks, not just
+by eye.
+
+## JSON output
+
+`--format json` prints the full structured report: target, timestamp,
+per-check status/detail/data, verdict and exit code. Handy for
+attaching to a ticket or feeding into another tool.
+
+## Development
+
+Run the test suite (standard library `unittest`, localhost only, no
+external network needed):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests cover port parsing, ping output parsing (Linux/macOS/Windows
+formats), DNS skip/failure paths, TCP open/closed against a local
+server, HTTP status/redirects/redirect-loops, certificate-expiry
+math, verdict/exit-code logic and the JSON report shape.
+
+## License
+
+MIT — see [LICENSE](LICENSE)
