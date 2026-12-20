@@ -32,7 +32,8 @@ python netdiag.py example.com
 ```bash
 netdiag example.com                     # DNS, ping, TCP 80/443, HTTP, TLS
 netdiag 192.168.1.1 --ports 22,80,443   # custom ports
-netdiag server.local --ports 8000-8010  # port ranges work too
+netdiag server.local --ports 8000-8010  # port ranges work too (max 1024 ports)
+netdiag ::1 --ports 22,80               # IPv6 targets work too ([::1] also accepted)
 netdiag example.com --format json       # machine-readable report
 netdiag example.com --no-ping           # skip ICMP (e.g. blocked network)
 netdiag example.com --insecure          # inspect a bad/self-signed cert
@@ -75,6 +76,11 @@ Notes on behavior:
   expired or self-signed ones.
 - TCP checks connect to the first resolved address, so a DNS problem
   shows up once, in the `dns` line, instead of polluting every check.
+  The TLS check still sends the hostname as SNI, so virtual hosts
+  present the right certificate.
+- The target must be a plain hostname or IP: `host:port`, URLs and
+  `user@host` are usage errors (exit 2), not DNS failures. Use
+  `--ports` for ports.
 
 ## Exit codes
 
@@ -102,10 +108,12 @@ external network needed):
 python -m unittest discover -s tests -v
 ```
 
-Tests cover port parsing, ping output parsing (Linux/macOS/Windows
-formats), DNS skip/failure paths, TCP open/closed against a local
-server, HTTP status/redirects/redirect-loops, certificate-expiry
-math, verdict/exit-code logic and the JSON report shape.
+Tests cover port parsing (including the 1024-port cap), target
+validation, ping output parsing (Linux/macOS/Windows formats), DNS
+skip/failure paths, TCP open/closed against a local server, HTTP
+status/redirects/redirect-loops/malformed-redirect handling,
+certificate DER decoding and expiry math, verdict/exit-code logic
+and the JSON report shape.
 
 ## License
 

@@ -20,14 +20,17 @@ import ssl
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urljoin, urlparse, urlunparse
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Certificate is flagged as expiring soon below this many days.
 CERT_WARN_DAYS = 30
 MAX_REDIRECTS = 5
+# Sequential connect checks: more ports than this would take so long
+# (and parse so slowly) that it is a usage error, not a diagnostic.
+MAX_PORTS = 1024
 
 
 def result(name: str, status: str, detail: str, **data) -> dict:
@@ -38,6 +41,7 @@ def result(name: str, status: str, detail: str, **data) -> dict:
 def parse_ports(value: str) -> list[int]:
     """Parse '22,80,443' or ranges like '8000-8010' into a port list."""
     ports: list[int] = []
+    seen: set[int] = set()
     for part in value.split(","):
         part = part.strip()
         if not part:
@@ -55,6 +59,9 @@ def parse_ports(value: str) -> list[int]:
             if start > end:
                 raise argparse.ArgumentTypeError(
                     f"Port range start is after its end: {part}")
+            if end - start + 1 > MAX_PORTS:
+                raise argparse.ArgumentTypeError(
+                    f"Too many ports (max {MAX_PORTS}): {part}")
             candidates = range(start, end + 1)
         else:
             try:
@@ -66,8 +73,12 @@ def parse_ports(value: str) -> list[int]:
                 raise argparse.ArgumentTypeError(
                     f"Port out of range (1-65535): {candidates[0]}")
         for port in candidates:
-            if port not in ports:
+            if port not in seen:
+                seen.add(port)
                 ports.append(port)
+                if len(ports) > MAX_PORTS:
+                    raise argparse.ArgumentTypeError(
+                        f"Too many ports (max {MAX_PORTS})")
     if not ports:
         raise argparse.ArgumentTypeError("No ports given")
     return ports
@@ -81,6 +92,49 @@ def is_ip_address(target: str) -> bool:
         return False
 
 
+def validate_target(target: str) -> str | None:
+    """Normalize a CLI target, or return None if it is not a plain
+    hostname or IP address.
+
+    Accepts bracketed IPv6 ('[::1]' -> '::1'), trailing-dot and
+    underscore hostnames and Unicode (IDN) names. Rejects schemes,
+    host:port, userinfo, paths, whitespace and control characters,
+    which otherwise surface as confusing DNS failures (or, for ANSI
+    escapes, as terminal injection in the report).
+    """
+    target = target.strip()
+    if target.startswith("[") and target.endswith("]"):
+        inner = target[1:-1]
+        return inner if ":" in inner and is_ip_address(inner) else None
+    if is_ip_address(target):
+        return target
+    if not target or len(target) > 254:
+        return None
+    labels = target.rstrip(".").split(".")
+    encoded_len = len(labels) - 1  # dots
+    for label in labels:
+        if not label or label.startswith("-") or label.endswith("-"):
+            return None
+        if any(not (ch.isalnum() or ch in "-_") for ch in label):
+            return None
+        try:
+            encoded_len += len(label.encode("idna"))
+        except UnicodeError:
+            return None
+        if len(label.encode("idna")) > 63:
+            return None
+    if encoded_len > 253:
+        return None
+    return target
+
+
+def _url_host(target: str) -> str:
+    """Host part for building a URL: bracket IPv6, escape zone id."""
+    if ":" in target:
+        return f"[{target.replace('%', '%25')}]"
+    return target
+
+
 # ---------------------------------------------------------------- DNS
 
 def check_dns(target: str) -> dict:
@@ -92,9 +146,12 @@ def check_dns(target: str) -> dict:
     start = time.perf_counter()
     try:
         infos = socket.getaddrinfo(target, None)
-    except socket.gaierror as e:
+    except (socket.gaierror, UnicodeError, ValueError) as e:
+        # UnicodeError: label too long / empty label fails IDNA
+        # encoding inside getaddrinfo, before any DNS query.
         return result("dns", "fail",
-                      f"DNS resolution failed: {e.strerror or e}",
+                      f"DNS resolution failed: "
+                      f"{getattr(e, 'strerror', None) or e}",
                       addresses=[])
     elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
     addresses: list[str] = []
@@ -152,9 +209,15 @@ def check_ping(target: str, timeout: float = 2.0, count: int = 3) -> dict:
         return result("ping", "fail",
                       f"Ping timed out after {timeout * count + 5:.0f}s "
                       "(host unreachable or ICMP blocked)")
-    stats = parse_ping_output(proc.stdout + proc.stderr)
+    output = proc.stdout + proc.stderr
+    stats = parse_ping_output(output)
     loss, avg = stats["packet_loss_percent"], stats["avg_rtt_ms"]
     if loss is None and avg is None:
+        if re.search(r"operation not permitted|permission denied|"
+                     r"access is denied", output, re.IGNORECASE):
+            return result("ping", "skip",
+                          "ping not permitted on this system "
+                          "(ICMP needs privileges here)")
         return result("ping", "fail",
                       "Ping failed (host unreachable or ICMP blocked)",
                       **stats)
@@ -162,9 +225,14 @@ def check_ping(target: str, timeout: float = 2.0, count: int = 3) -> dict:
         return result("ping", "fail",
                       "100% packet loss (host down or ICMP blocked)",
                       **stats)
-    detail = f"{loss:g}% packet loss"
+    # Either value may be missing on its own (e.g. localized ping
+    # output where only the RTT line matches).
+    parts = []
+    if loss is not None:
+        parts.append(f"{loss:g}% packet loss")
     if avg is not None:
-        detail += f", avg RTT {avg:g} ms"
+        parts.append(f"avg RTT {avg:g} ms")
+    detail = ", ".join(parts)
     status = "warn" if (loss and loss > 0) or (avg and avg > 200) else "ok"
     return result("ping", status, detail, **stats)
 
@@ -182,7 +250,8 @@ def check_tcp_port(host: str, port: int, timeout: float = 2.0) -> dict:
         return {"port": port, "state": "closed", "connect_ms": None}
     except (socket.timeout, TimeoutError):
         return {"port": port, "state": "filtered", "connect_ms": None}
-    except OSError as e:
+    except (OSError, ValueError, OverflowError) as e:
+        # ValueError/OverflowError: invalid timeout (negative, NaN, inf)
         return {"port": port, "state": "error", "connect_ms": None,
                 "error": str(e)}
 
@@ -205,34 +274,78 @@ def check_tcp(host: str, ports: list[int], timeout: float = 2.0) -> dict:
 
 # ---------------------------------------------------------------- HTTP
 
+def _strip_userinfo(url: str) -> str:
+    """Remove user:password@ from a URL so credentials a server puts
+    in a redirect never land in the report (meant for tickets)."""
+    try:
+        parsed = urlparse(url)
+        if parsed.username is None and parsed.password is None:
+            return url
+        netloc = _url_host(parsed.hostname or "")
+        if parsed.port is not None:
+            netloc += f":{parsed.port}"
+        return urlunparse(parsed._replace(netloc=netloc))
+    except ValueError:
+        return url
+
+
 def check_http(url: str, timeout: float = 5.0,
                insecure: bool = False) -> dict:
     """GET a URL, following up to MAX_REDIRECTS redirects manually so
     the chain can be reported."""
+    url = _strip_userinfo(url)
     chain: list[dict] = []
     current = url
     start = time.perf_counter()
     for _ in range(MAX_REDIRECTS + 1):
-        parsed = urlparse(current)
-        scheme = parsed.scheme or "http"
-        host = parsed.hostname
+        try:
+            parsed = urlparse(current)
+            host = parsed.hostname
+            explicit_port = parsed.port
+        except ValueError:
+            # e.g. a redirect to http://host:99999/ or http://[::1
+            return result("http", "fail", f"Invalid URL: {current}",
+                          url=url, chain=chain)
+        scheme = (parsed.scheme or "http").lower()
+        if scheme not in ("http", "https"):
+            return result("http", "fail",
+                          f"Unsupported URL scheme: {scheme}://",
+                          url=url, chain=chain)
         if not host:
             return result("http", "fail", f"Invalid URL: {url}",
                           url=url, chain=chain)
-        port = parsed.port or (443 if scheme == "https" else 80)
+        if explicit_port is not None \
+                and not 1 <= explicit_port <= 65535:
+            return result("http", "fail",
+                          f"Invalid URL port: {explicit_port}",
+                          url=url, chain=chain)
+        port = explicit_port if explicit_port is not None else (
+            443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        if scheme == "https":
-            context = ssl.create_default_context()
-            if insecure:
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-            conn = http.client.HTTPSConnection(
-                host, port, timeout=timeout, context=context)
+        if is_ip_address(host):
+            conn_host = host.replace("%25", "%")  # IPv6 zone id
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            try:
+                # IDN: connection, Host header and SNI need punycode.
+                conn_host = host.encode("idna").decode("ascii")
+            except UnicodeError:
+                return result("http", "fail",
+                              f"Invalid hostname in URL: {host}",
+                              url=url, chain=chain)
+        conn = None
         try:
+            if scheme == "https":
+                context = ssl.create_default_context()
+                if insecure:
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                conn = http.client.HTTPSConnection(
+                    conn_host, port, timeout=timeout, context=context)
+            else:
+                conn = http.client.HTTPConnection(
+                    conn_host, port, timeout=timeout)
             conn.request("GET", path,
                          headers={"User-Agent": f"netdiag/{__version__}",
                                   "Accept": "*/*"})
@@ -246,14 +359,16 @@ def check_http(url: str, timeout: float = 5.0,
                           f"TLS certificate verification failed: {e}. "
                           "Re-run with --insecure to inspect anyway.",
                           url=url, chain=chain)
-        except (OSError, http.client.HTTPException) as e:
+        except (OSError, http.client.HTTPException,
+                UnicodeError, ValueError) as e:
             return result("http", "fail", f"HTTP request failed: {e}",
                           url=url, chain=chain)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         chain.append({"url": current, "status": status_code})
         if status_code in (301, 302, 303, 307, 308) and location:
-            current = urljoin(current, location)
+            current = _strip_userinfo(urljoin(current, location))
             continue
         elapsed_ms = round((time.perf_counter() - start) * 1000, 1)
         redirects = len(chain) - 1
@@ -298,18 +413,165 @@ def _name_to_string(name) -> str:
     return ", ".join(parts)
 
 
-def check_tls(host: str, port: int = 443, timeout: float = 5.0) -> dict:
+_OID_NAMES = {
+    "2.5.4.3": "commonName", "2.5.4.5": "serialNumber",
+    "2.5.4.6": "countryName", "2.5.4.7": "localityName",
+    "2.5.4.8": "stateOrProvinceName", "2.5.4.9": "streetAddress",
+    "2.5.4.10": "organizationName", "2.5.4.11": "organizationalUnitName",
+    "2.5.4.17": "postalCode", "2.5.4.97": "organizationIdentifier",
+    "1.2.840.113549.1.9.1": "emailAddress",
+    "0.9.2342.19200300.100.1.25": "domainComponent",
+    "0.9.2342.19200300.100.1.1": "userId",
+}
+_STRING_CODECS = {0x0C: "utf-8", 0x13: "ascii", 0x16: "ascii",
+                  0x14: "latin-1", 0x1A: "ascii", 0x1E: "utf-16-be",
+                  0x1C: "utf-32-be"}
+
+
+def _read_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    """One DER tag-length-value. Returns (tag, content, next_offset)."""
+    if offset >= len(data):
+        raise ValueError("truncated DER")
+    tag = data[offset]
+    offset += 1
+    if tag & 0x1F == 0x1F:  # multi-byte tag number
+        while data[offset] & 0x80:
+            offset += 1
+        offset += 1
+    if offset >= len(data):
+        raise ValueError("truncated DER")
+    first = data[offset]
+    offset += 1
+    if first & 0x80:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + count > len(data):
+            raise ValueError("bad DER length")
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+    else:
+        length = first
+    end = offset + length
+    if end > len(data):
+        raise ValueError("truncated DER")
+    return tag, data[offset:end], end
+
+
+def _der_children(content: bytes) -> list[tuple[int, bytes]]:
+    children, offset = [], 0
+    while offset < len(content):
+        tag, value, offset = _read_tlv(content, offset)
+        children.append((tag, value))
+    return children
+
+
+def _decode_oid(content: bytes) -> str:
+    if not content:
+        raise ValueError("empty OID")
+    arcs = [min(content[0] // 40, 2)]
+    arcs.append(content[0] - arcs[0] * 40)
+    value = 0
+    for byte in content[1:]:
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            arcs.append(value)
+            value = 0
+    return ".".join(str(arc) for arc in arcs)
+
+
+def _parse_der_name(content: bytes) -> tuple:
+    """X.501 Name -> getpeercert()-style tuple of RDN tuples."""
+    rdns = []
+    for _set_tag, set_content in _der_children(content):
+        attrs = []
+        for _seq_tag, seq_content in _der_children(set_content):
+            oid_part, value_part = _der_children(seq_content)[:2]
+            oid = _decode_oid(oid_part[1])
+            codec = _STRING_CODECS.get(value_part[0], "utf-8")
+            attrs.append((_OID_NAMES.get(oid, oid),
+                          value_part[1].decode(codec, "replace")))
+        rdns.append(tuple(attrs))
+    return tuple(rdns)
+
+
+def _parse_der_time(tag: int, content: bytes) -> str:
+    """UTCTime/GeneralizedTime -> 'Dec 20 10:00:00 2027 GMT'."""
+    text = content.decode("ascii")
+    match = re.fullmatch(
+        r"(\d{2}|\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?"
+        r"(?:[.,]\d+)?(Z|[+-]\d{4})?", text)
+    if not match:
+        raise ValueError(f"bad certificate time {text!r}")
+    year = int(match.group(1))
+    if tag == 0x17:  # UTCTime: two-digit year, RFC 5280 window
+        year += 2000 if year < 50 else 1900
+    moment = datetime(year, int(match.group(2)), int(match.group(3)),
+                      int(match.group(4)), int(match.group(5)),
+                      int(match.group(6) or 0), tzinfo=timezone.utc)
+    offset = match.group(7)
+    if offset and offset != "Z":
+        sign = 1 if offset[0] == "+" else -1
+        moment -= sign * timedelta(hours=int(offset[1:3]),
+                                   minutes=int(offset[3:5]))
+    return moment.strftime("%b %d %H:%M:%S %Y GMT")
+
+
+def _decode_cert_der(der: bytes) -> dict:
+    """Issuer/subject/validity from a DER certificate, in the same
+    shape as SSLSocket.getpeercert().
+
+    Needed because getpeercert() returns {} when verification is off
+    (CERT_NONE), which is exactly the mode used to inspect expired
+    or self-signed certificates. Returns {} on any parse problem.
+    """
+    try:
+        tag, cert, _ = _read_tlv(der, 0)
+        if tag != 0x30:
+            return {}
+        _tbs_tag, tbs, _ = _read_tlv(cert, 0)
+        fields = _der_children(tbs)
+        index = 1 if fields and fields[0][0] == 0xA0 else 0  # version
+        # serial, signature, issuer, validity, subject, ...
+        issuer = _parse_der_name(fields[index + 2][1])
+        validity = _der_children(fields[index + 3][1])
+        subject = _parse_der_name(fields[index + 4][1])
+        return {"issuer": issuer, "subject": subject,
+                "notBefore": _parse_der_time(*validity[0]),
+                "notAfter": _parse_der_time(*validity[1])}
+    except (ValueError, IndexError, OverflowError):
+        return {}
+
+
+def check_tls(host: str, port: int = 443, timeout: float = 5.0,
+              server_hostname: str | None = "") -> dict:
     """Fetch the TLS certificate (verification off: the point is to
-    inspect the cert, including expired or self-signed ones)."""
+    inspect the cert, including expired or self-signed ones).
+
+    server_hostname is the SNI name: "" derives it from host (none
+    for IP literals), None sends no SNI. Pass the original hostname
+    when connecting to a resolved IP, or a vhost may serve its
+    default certificate instead of the site's.
+    """
+    if server_hostname == "":
+        sni = None if is_ip_address(host) else host
+    else:
+        sni = server_hostname
+    if sni and not is_ip_address(sni):
+        try:
+            sni = sni.encode("idna").decode("ascii")
+        except UnicodeError:
+            return result("tls", "fail", f"Invalid hostname: {sni}")
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
-            with context.wrap_socket(sock, server_hostname=host) as tls:
+            with context.wrap_socket(sock, server_hostname=sni) as tls:
                 cert = tls.getpeercert()
+                if not cert:
+                    der = tls.getpeercert(binary_form=True)
+                    cert = _decode_cert_der(der) if der else {}
                 version = tls.version()
-    except (OSError, ssl.SSLError) as e:
+    except (OSError, ssl.SSLError, ValueError) as e:
         return result("tls", "fail", f"TLS handshake failed: {e}")
     if not cert:
         return result("tls", "warn",
@@ -451,16 +713,17 @@ def run_diagnostics(target: str, ports: list[int], timeout: float,
     http_port = 80 if 80 in open_ports else None
     https_port = 443 if 443 in open_ports else None
     if force_http or http_port or https_port:
+        url_host = _url_host(target)
         if https_port:
-            url = f"https://{target}"
+            url = f"https://{url_host}"
         elif http_port:
-            url = f"http://{target}"
+            url = f"http://{url_host}"
         elif open_ports:
             # --http with only non-standard ports open: probe the
             # first open port over plain HTTP.
-            url = f"http://{target}:{open_ports[0]}"
+            url = f"http://{url_host}:{open_ports[0]}"
         else:
-            url = f"https://{target}"
+            url = f"https://{url_host}"
         checks.append(check_http(url, timeout=max(timeout, 5.0),
                                  insecure=insecure))
     else:
@@ -468,8 +731,9 @@ def run_diagnostics(target: str, ports: list[int], timeout: float,
                              "Ports 80/443 not open; use --http to force"))
 
     if https_port:
-        checks.append(check_tls(connect_host, 443,
-                                timeout=max(timeout, 5.0)))
+        checks.append(check_tls(
+            connect_host, 443, timeout=max(timeout, 5.0),
+            server_hostname=None if is_ip_address(target) else target))
     else:
         checks.append(result("tls", "skip", "Port 443 not open"))
 
@@ -498,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: 80,443)")
     parser.add_argument("--timeout", type=float, default=2.0,
                         help="Per-check timeout in seconds (0.1-60, "
-                             "default 2)")
+                             "default 2; HTTP/TLS use at least 5)")
     parser.add_argument("--format", choices=["text", "json"],
                         default="text", help="Output format")
     parser.add_argument("--http", action="store_true",
@@ -515,10 +779,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if not 0.1 <= args.timeout <= 60:
         parser.error("--timeout must be between 0.1 and 60 seconds")
-    target = args.target.strip()
-    if not target or target.startswith("-") or " " in target \
-            or "/" in target:
-        parser.error("Target must be a hostname or IP address")
+    target = validate_target(args.target)
+    if target is None:
+        parser.error("Target must be a hostname or IP address "
+                     "(no scheme, port or path; use --ports)")
 
     report = run_diagnostics(
         target, args.ports, args.timeout,
@@ -535,6 +799,13 @@ def run() -> None:
     """Synchronous entry point for the `netdiag` console script."""
     try:
         sys.exit(main())
+    except BrokenPipeError:
+        # e.g. `netdiag host --format json | head`
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         sys.exit(130)

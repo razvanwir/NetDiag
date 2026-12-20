@@ -1,4 +1,5 @@
 import argparse
+import base64
 import http.server
 import json
 import os
@@ -96,6 +97,17 @@ class PingParseTests(unittest.TestCase):
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/badport", "/ftp", "/creds"):
+            location = {
+                "/badport": "http://127.0.0.1:99999/",
+                "/ftp": "ftp://127.0.0.1:9/",
+                "/creds": "http://user:secretpass@127.0.0.1:%d/"
+                          % self.server.server_address[1],
+            }[self.path]
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.end_headers()
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/")
@@ -177,6 +189,52 @@ class LocalServerTests(unittest.TestCase):
         self.assertEqual(check["status"], "fail")
 
 
+    def test_http_redirect_to_invalid_port_fails_not_crashes(self):
+        check = netdiag.check_http(
+            f"http://127.0.0.1:{self.port}/badport", timeout=5)
+        self.assertEqual(check["status"], "fail")
+
+    def test_http_redirect_to_non_http_scheme_fails(self):
+        check = netdiag.check_http(
+            f"http://127.0.0.1:{self.port}/ftp", timeout=5)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("Unsupported URL scheme", check["detail"])
+
+    def test_http_redirect_credentials_not_in_report(self):
+        check = netdiag.check_http(
+            f"http://127.0.0.1:{self.port}/creds", timeout=5)
+        self.assertEqual(check["status"], "ok")
+        self.assertNotIn("secretpass", json.dumps(check))
+
+    def test_tcp_invalid_timeout_is_error_state(self):
+        for bad in (-1, float("nan"), float("inf")):
+            entry = netdiag.check_tcp_port("127.0.0.1", self.port,
+                                           timeout=bad)
+            self.assertEqual(entry["state"], "error", msg=bad)
+
+
+class HttpMalformedUrlTests(unittest.TestCase):
+    def test_malformed_urls_fail_not_crash(self):
+        for url in ("http://127.0.0.1:99999/", "http://127.0.0.1:abc/",
+                    "http://[::1/", "http://127.0.0.1:0/",
+                    "gopher://127.0.0.1/", "http:///"):
+            check = netdiag.check_http(url, timeout=0.5)
+            self.assertEqual(check["status"], "fail", msg=url)
+
+    def test_idn_hostname_uses_punycode(self):
+        response = mock.Mock(status=200)
+        response.getheader.return_value = ""
+        conn = mock.Mock()
+        conn.getresponse.return_value = response
+        with mock.patch.object(netdiag.http.client, "HTTPConnection",
+                               return_value=conn) as factory:
+            check = netdiag.check_http("http://münchen.invalid/",
+                                       timeout=1)
+        self.assertEqual(check["status"], "ok")
+        self.assertEqual(factory.call_args[0][0],
+                         "xn--mnchen-3ya.invalid")
+
+
 class CertExpiryTests(unittest.TestCase):
     def _not_after(self, days_from_now):
         moment = datetime.now(timezone.utc) + timedelta(days=days_from_now)
@@ -253,6 +311,153 @@ class ReportShapeTests(unittest.TestCase):
 
     def test_version_is_set(self):
         self.assertRegex(netdiag.__version__, r"^\d+\.\d+\.\d+$")
+
+
+
+# Self-signed localhost cert (CN=localhost, O=TestOrg, C=RO,
+# notAfter Dec 17 2036), DER only -- no private key.
+_TEST_CERT_DER = base64.b64decode(
+    "MIIDRzCCAi+gAwIBAgIUOagCfeikHoRz6j6KbtVinlnYtNIwDQYJKoZIhvcNAQEL"
+    "BQAwMzESMBAGA1UEAwwJbG9jYWxob3N0MRAwDgYDVQQKDAdUZXN0T3JnMQswCQYD"
+    "VQQGEwJSTzAeFw0yNjEyMjAxMDM3NTBaFw0zNjEyMTcxMDM3NTBaMDMxEjAQBgNV"
+    "BAMMCWxvY2FsaG9zdDEQMA4GA1UECgwHVGVzdE9yZzELMAkGA1UEBhMCUk8wggEi"
+    "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQC59oz5od1BOj0XXEwX9F3Z8WqP"
+    "DWlD1MJQVadgqkJWXtRojq6GXZxXLzbWRQfI2t3Xb1I/+rtm3ooC5mHHOBYJ"
+    "Lq8CsUVxMgBqdL1LKZYUjvyCJ19ocvak+CVN6qgTuZBe+j5FeZuXFMMig6QvpXK0"
+    "Mhgg4HjjBNTKwwa7tGIn7gRjw5u+8QVfwZRpfd//hI4BD91pwkZtomDjTUg+SxyH"
+    "98rE6mrJQXHuVKM7DhxDQMsoIZtP0akaLmPKzNP/W/xkJJ84aIl9ImCgqpIaJ6Ca"
+    "MyaYBOgYTyFIW7BjXaZcJd541s/cvTHb/8+P"
+    "FZu++f69RgQIbyRKkstMAKt+bzQ1AgMBAAGjUzBRMB0GA1UdDgQWBBQR5tIW074N"
+    "cto6VgupYUiXc5oh0DAfBgNVHSMEGDAWgBQR5tIW074Ncto6VgupYUiXc5oh0DAP"
+    "BgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCa1rHfCE3OaTs2fose"
+    "rOXklLGfj9aVd4HU22FyPH3sBb1yh4AtHkM3J1I5/qdYSf+ijAFP1eSOm/w/uKRn"
+    "on+I+MCzvL3jwhPjUwkjNNioCS6oy37LhnBw8YaY32S2QH25JS9iwwI73y+MYpzo"
+    "YwyFus09Mc1nz23Y9yn5peI9a+Abid9ZYb2bqeJxVTVdSIZG7ShnqL4jXBvSbbxp"
+    "6VXasJFc+0YP7V8RTj3slLbfJ9gUAcHBr0u2cddeAOKgGVy3J1RM/IhXtchkEwHy"
+    "1D+EhX/uYNaBb7TD6m6MbBq9hZWTEq76MKFyZRxRfDR5cJ6m6xG+cDNP+G/XlQrm"
+    "xgLD")
+
+
+class CertDerTests(unittest.TestCase):
+    def test_decode_cert_der(self):
+        cert = netdiag._decode_cert_der(_TEST_CERT_DER)
+        self.assertIn(("commonName", "localhost"), cert["subject"][0])
+        self.assertIn("TestOrg", str(cert["issuer"]))
+        self.assertEqual(cert["notAfter"], "Dec 17 10:37:50 2036 GMT")
+        days = netdiag.cert_days_remaining(
+            cert["notAfter"],
+            now=datetime(2026, 12, 20, tzinfo=timezone.utc))
+        self.assertGreater(days, 3600)
+
+    def test_decode_garbage_returns_empty(self):
+        self.assertEqual(netdiag._decode_cert_der(b""), {})
+        self.assertEqual(netdiag._decode_cert_der(b"not a cert"), {})
+        self.assertEqual(
+            netdiag._decode_cert_der(_TEST_CERT_DER[:40]), {})
+
+    def test_check_tls_inspects_unverified_cert(self):
+        # getpeercert() is {} under CERT_NONE; check_tls must fall
+        # back to the binary cert instead of always warning.
+        tls = mock.MagicMock()
+        tls.getpeercert.side_effect = [{}, _TEST_CERT_DER]
+        tls.version.return_value = "TLSv1.3"
+        context = mock.MagicMock()
+        context.wrap_socket.return_value.__enter__.return_value = tls
+        with mock.patch.object(netdiag.ssl, "create_default_context",
+                               return_value=context), \
+                mock.patch.object(netdiag.socket, "create_connection"):
+            check = netdiag.check_tls("127.0.0.1", 443, timeout=1)
+        self.assertEqual(check["status"], "ok")
+        self.assertIn("commonName=localhost", check["data"]["subject"])
+        self.assertIsNotNone(check["data"]["days_remaining"])
+
+
+class ValidateTargetTests(unittest.TestCase):
+    def test_accepted(self):
+        for target, expected in (
+                ("127.0.0.1", "127.0.0.1"), ("::1", "::1"),
+                ("[::1]", "::1"), ("localhost", "localhost"),
+                ("localhost.", "localhost."),
+                ("server-1.local", "server-1.local"),
+                ("_dmarc.local", "_dmarc.local"),
+                ("münchen.local", "münchen.local")):
+            self.assertEqual(netdiag.validate_target(target), expected,
+                             msg=target)
+
+    def test_rejected(self):
+        for target in ("", "  ", "http://127.0.0.1", "127.0.0.1:8080",
+                       "user@host", "host/path", "host?x=1", "a b",
+                       "a\tb", "\x1b[31mhost", "-bad.local",
+                       "bad-.local", "a..b", "[127.0.0.1]",
+                       "a" * 64 + ".local"):
+            self.assertIsNone(netdiag.validate_target(target),
+                              msg=repr(target))
+
+
+class RegressionTests(unittest.TestCase):
+    def test_parse_ports_huge_range_rejected_fast(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            netdiag.parse_ports("1-65535")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            netdiag.parse_ports("1-600,601-1200")
+        self.assertEqual(len(netdiag.parse_ports("1-1024")), 1024)
+
+    def test_dns_bad_label_fails_not_crashes(self):
+        for host in ("a" * 64 + ".localhost", "a..localhost"):
+            check = netdiag.check_dns(host)
+            self.assertEqual(check["status"], "fail", msg=host)
+
+    def test_ping_avg_only_output(self):
+        fake = mock.Mock(
+            stdout="rtt min/avg/max/mdev = 1/2/3/0 ms", stderr="")
+        with mock.patch.object(netdiag.subprocess, "run",
+                               return_value=fake):
+            check = netdiag.check_ping("127.0.0.1")
+        self.assertEqual(check["status"], "ok")
+        self.assertIn("avg RTT 2 ms", check["detail"])
+
+    def test_ping_not_permitted_skips(self):
+        fake = mock.Mock(
+            stdout="", stderr="ping: socket: Operation not permitted")
+        with mock.patch.object(netdiag.subprocess, "run",
+                               return_value=fake):
+            check = netdiag.check_ping("127.0.0.1")
+        self.assertEqual(check["status"], "skip")
+
+    def test_main_usage_errors_exit_two(self):
+        for argv in (["127.0.0.1:8080"], ["http://127.0.0.1"],
+                     ["127.0.0.1", "--timeout", "nan"],
+                     ["127.0.0.1", "--timeout", "0"],
+                     ["127.0.0.1", "--ports", "1-65535"],
+                     ["127.0.0.1", "--ports", "0"],
+                     []):
+            with self.assertRaises(SystemExit, msg=str(argv)) as ctx:
+                with mock.patch("sys.stderr"):
+                    netdiag.main(argv)
+            self.assertEqual(ctx.exception.code, 2, msg=str(argv))
+
+    def test_ipv6_target_http_check(self):
+        class Server6(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+        try:
+            server = Server6(("::1", 0), _Handler)
+        except OSError:
+            self.skipTest("IPv6 loopback unavailable")
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            report = netdiag.run_diagnostics(
+                "::1", [port], timeout=1, do_ping=False,
+                force_http=True)
+        finally:
+            server.shutdown()
+            server.server_close()
+        http_check = [c for c in report["checks"]
+                      if c["check"] == "http"][0]
+        self.assertEqual(http_check["status"], "ok")
+        self.assertEqual(report["exit_code"], 0)
 
 
 if __name__ == "__main__":
