@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 # Certificate is flagged as expiring soon below this many days.
 CERT_WARN_DAYS = 30
@@ -83,6 +83,44 @@ def parse_ports(value: str) -> list[int]:
     if not ports:
         raise argparse.ArgumentTypeError("No ports given")
     return ports
+
+
+# All checks, in report order. --only selects a subset of these;
+# the report always keeps this order, whatever order the user typed.
+CHECK_NAMES = ("local", "dns", "ping", "tcp", "http", "tls")
+
+
+def _validate_only(only) -> list[str] | None:
+    """Normalize an --only selection to canonical report order.
+
+    None means "all checks". Names are case-insensitive and
+    duplicates collapse. Unknown or empty selections raise
+    ValueError naming the valid checks.
+    """
+    if only is None:
+        return None
+    if isinstance(only, str):
+        only = only.split(",")
+    names = [str(name).strip().lower() for name in only]
+    names = [name for name in names if name]
+    valid = ", ".join(CHECK_NAMES)
+    if not names:
+        raise ValueError(
+            f"No checks given for --only. Valid checks: {valid}")
+    unknown = [name for name in names if name not in CHECK_NAMES]
+    if unknown:
+        raise ValueError(
+            f"Unknown check {unknown[0]!r} for --only. "
+            f"Valid checks: {valid}")
+    return [name for name in CHECK_NAMES if name in names]
+
+
+def parse_only(value: str) -> list[str]:
+    """Parse '--only dns,tcp' into a validated check list."""
+    try:
+        return _validate_only(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def is_ip_address(target: str) -> bool:
@@ -657,10 +695,13 @@ def check_local() -> dict:
 
 # ---------------------------------------------------------------- report
 
-def verdict(checks: list[dict]) -> tuple[str, int]:
+def verdict(checks: list[dict],
+            only: list[str] | None = None) -> tuple[str, int]:
     """Overall verdict text and process exit code.
 
     Any fail -> exit 1. Warnings and skips do not fail the run.
+    Only the checks in `checks` count; with an --only subset the
+    passing text says so, instead of claiming all checks passed.
     """
     failed = [c["check"] for c in checks if c["status"] == "fail"]
     warned = [c["check"] for c in checks if c["status"] == "warn"]
@@ -668,6 +709,10 @@ def verdict(checks: list[dict]) -> tuple[str, int]:
         return (f"FAIL — problem in: {', '.join(failed)}", 1)
     if warned:
         return (f"OK with warnings — check: {', '.join(warned)}", 0)
+    selected = _validate_only(only)
+    if selected is not None and len(selected) < len(CHECK_NAMES):
+        return (f"OK — selected checks passed "
+                f"({', '.join(selected)})", 0)
     return ("OK — all checks passed", 0)
 
 
@@ -827,62 +872,116 @@ def format_text(report: dict, *, color: bool = False,
     return text
 
 
+def _http_url(target: str, ports: list[int], open_ports: list[int],
+              only_mode: bool) -> str:
+    """URL for the HTTP check, from what is known to be open.
+
+    HTTPS wins when 443 is open, then plain HTTP on 80, then the
+    first open non-standard port. When nothing is known open (the
+    tcp check was not selected, or every port was closed) an
+    explicit --only http still has to try something: 443/80 from
+    --ports if present, else plain HTTP on the first --ports value
+    (so `--only http --ports 8080` probes http://target:8080).
+    The plain --http fallback stays https://target, as before.
+    """
+    url_host = _url_host(target)
+    if 443 in open_ports:
+        return f"https://{url_host}"
+    if 80 in open_ports:
+        return f"http://{url_host}"
+    if open_ports:
+        return f"http://{url_host}:{open_ports[0]}"
+    if only_mode:
+        if 443 in ports:
+            return f"https://{url_host}"
+        if 80 in ports:
+            return f"http://{url_host}"
+        if ports:
+            return f"http://{url_host}:{ports[0]}"
+    return f"https://{url_host}"
+
+
 def run_diagnostics(target: str, ports: list[int], timeout: float,
                     insecure: bool = False, do_ping: bool = True,
-                    force_http: bool = False) -> dict:
+                    force_http: bool = False,
+                    only: list[str] | None = None) -> dict:
+    """Run the selected checks (all of them when only is None).
+
+    With --only, exactly the named checks run and the verdict and
+    exit code come from those alone. A named http/tls check is
+    attempted even when tcp was not selected or 80/443 were not
+    open; --no-ping still turns a named ping into a skip, and
+    --http cannot add http back when --only leaves it out.
+    """
+    selected_list = _validate_only(only)
+    selected = (set(selected_list) if selected_list is not None
+                else set(CHECK_NAMES))
     checks: list[dict] = []
-    checks.append(check_local())
 
-    dns = check_dns(target)
-    checks.append(dns)
-    # Connect to the first resolved address when we have one, so TCP
-    # results are not polluted by a second, hidden DNS lookup.
-    connect_host = (dns["data"]["addresses"][0]
-                    if dns["data"].get("addresses") else target)
+    if "local" in selected:
+        checks.append(check_local())
 
-    if do_ping:
-        checks.append(check_ping(connect_host, timeout=timeout))
-    else:
-        checks.append(result("ping", "skip", "Skipped (--no-ping)"))
+    # Connect to the first resolved address when the dns check ran,
+    # so TCP results are not polluted by a second, hidden DNS
+    # lookup. Without it, the target itself is handed to ping/TCP/
+    # HTTP/TLS, which resolve it as part of connecting.
+    connect_host = target
+    if "dns" in selected:
+        dns = check_dns(target)
+        checks.append(dns)
+        if dns["data"].get("addresses"):
+            connect_host = dns["data"]["addresses"][0]
 
-    tcp = check_tcp(connect_host, ports, timeout=timeout)
-    checks.append(tcp)
-    open_ports = tcp["data"]["open_ports"]
-
-    http_port = 80 if 80 in open_ports else None
-    https_port = 443 if 443 in open_ports else None
-    if force_http or http_port or https_port:
-        url_host = _url_host(target)
-        if https_port:
-            url = f"https://{url_host}"
-        elif http_port:
-            url = f"http://{url_host}"
-        elif open_ports:
-            # --http with only non-standard ports open: probe the
-            # first open port over plain HTTP.
-            url = f"http://{url_host}:{open_ports[0]}"
+    if "ping" in selected:
+        if do_ping:
+            checks.append(check_ping(connect_host, timeout=timeout))
         else:
-            url = f"https://{url_host}"
-        checks.append(check_http(url, timeout=max(timeout, 5.0),
-                                 insecure=insecure))
-    else:
-        checks.append(result("http", "skip",
-                             "Ports 80/443 not open; use --http to force"))
+            checks.append(result("ping", "skip", "Skipped (--no-ping)"))
 
-    if https_port:
-        checks.append(check_tls(
-            connect_host, 443, timeout=max(timeout, 5.0),
-            server_hostname=None if is_ip_address(target) else target))
-    else:
-        checks.append(result("tls", "skip", "Port 443 not open"))
+    open_ports: list[int] = []
+    if "tcp" in selected:
+        tcp = check_tcp(connect_host, ports, timeout=timeout)
+        checks.append(tcp)
+        open_ports = tcp["data"]["open_ports"]
 
-    verdict_text, exit_code = verdict(checks)
+    if "http" in selected:
+        if selected_list is not None or force_http \
+                or 80 in open_ports or 443 in open_ports:
+            url = _http_url(target, ports, open_ports,
+                            only_mode=selected_list is not None)
+            checks.append(check_http(url, timeout=max(timeout, 5.0),
+                                     insecure=insecure))
+        else:
+            checks.append(result(
+                "http", "skip",
+                "Ports 80/443 not open; use --http to force"))
+
+    if "tls" in selected:
+        if selected_list is not None:
+            # Named explicitly: try it. A single --ports value
+            # picks a non-standard TLS port (--ports 8443).
+            tls_port = (ports[0] if len(ports) == 1
+                        and 443 not in ports else 443)
+            checks.append(check_tls(
+                connect_host, tls_port, timeout=max(timeout, 5.0),
+                server_hostname=None if is_ip_address(target)
+                else target))
+        elif 443 in open_ports:
+            checks.append(check_tls(
+                connect_host, 443, timeout=max(timeout, 5.0),
+                server_hostname=None if is_ip_address(target)
+                else target))
+        else:
+            checks.append(result("tls", "skip", "Port 443 not open"))
+
+    verdict_text, exit_code = verdict(checks, only=selected_list)
     return {
         "tool": "netdiag",
         "version": __version__,
         "target": target,
         "timestamp": datetime.now(timezone.utc).isoformat(
             timespec="seconds"),
+        "only": selected_list,
         "checks": checks,
         "verdict": verdict_text,
         "exit_code": exit_code,
@@ -904,6 +1003,12 @@ def main(argv: list[str] | None = None) -> int:
                              "default 2; HTTP/TLS use at least 5)")
     parser.add_argument("--format", choices=["text", "json"],
                         default="text", help="Output format")
+    parser.add_argument("--only", type=parse_only, default=None,
+                        metavar="CHECKS",
+                        help="Run only these checks, comma-separated: "
+                             "dns,ping,tcp,http,tls,local "
+                             "(e.g. --only dns,tcp). The verdict and "
+                             "exit code use only the selected checks")
     parser.add_argument("--http", action="store_true",
                         help="Run the HTTP/HTTPS check even if "
                              "80/443 are not in --ports or not open")
@@ -943,7 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_diagnostics(
         target, args.ports, args.timeout,
         insecure=args.insecure, do_ping=not args.no_ping,
-        force_http=args.http)
+        force_http=args.http, only=args.only)
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:

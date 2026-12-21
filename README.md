@@ -35,9 +35,12 @@ python netdiag.py example.com
 
 ```bash
 netdiag example.com                     # DNS, ping, TCP 80/443, HTTP, TLS
-netdiag 192.168.1.1 --ports 22,80,443   # custom ports
-netdiag server.local --ports 8000-8010  # port ranges work too (max 1024 ports)
+netdiag 192.0.2.1 --ports 22,80,443     # custom ports
+netdiag lab.example --ports 8000-8010   # port ranges work too (max 1024 ports)
 netdiag ::1 --ports 22,80               # IPv6 targets work too ([::1] also accepted)
+netdiag example.com --only dns,tcp      # run only the named checks
+netdiag lab.example --only http --ports 8080  # single port = HTTP port to probe
+netdiag lab.example --only tls --ports 8443   # single port = TLS port to probe
 netdiag example.com --format json       # machine-readable report
 netdiag example.com --no-ping           # skip ICMP (e.g. blocked network)
 netdiag example.com --insecure          # inspect a bad/self-signed cert
@@ -61,11 +64,11 @@ are used instead.
 /    / / -_)/ __/ // // / / _ `/ / _ `/
 /_/|_/ \___//__//___//_/   \__,_/ \__, /
                                   /___/
-  network diagnostics for L1 tickets - v0.1.2
+  network diagnostics for L1 tickets - v0.1.3
 
 NetDiag report for example.com (2026-12-20T08:40:00+00:00)
 ────────────────────────────────────────────────────────────
- ✓  LOCAL  ok    host DESKTOP-01, local IP 192.168.1.50, gateway 192.168.1.1
+ ✓  LOCAL  ok    host DESKTOP-01, local IP 192.0.2.50, gateway 192.0.2.1
  ✓  DNS    ok    Resolved to 93.184.215.14 in 12.4 ms
  ✓  PING   ok    0% packet loss, avg RTT 18 ms
  ✓  TCP    ok    80/open (19.2 ms), 443/open (18.7 ms)
@@ -88,6 +91,18 @@ Verdict: OK — all checks passed
 
 Notes on behavior:
 
+- `--only dns,ping,tcp,http,tls,local` runs just the named checks
+  (any subset, in any order; the report keeps its usual order).
+  The verdict and exit code are computed from the selected checks
+  alone, and a passing subset says `selected checks passed (...)`
+  instead of claiming everything passed. An unknown name is a
+  usage error that lists the valid checks. A named `http`/`tls`
+  check is attempted even when `tcp` was not selected or 80/443
+  were not open: with a single `--ports` value that port is probed
+  (`--only http --ports 8080`, `--only tls --ports 8443`),
+  otherwise HTTPS on 443 is preferred, then HTTP on 80.
+  `--no-ping` still turns a named `ping` into a skip, and `--http`
+  cannot add the HTTP check back when `--only` leaves it out.
 - The HTTP check runs when port 80 or 443 is open, or when you pass
   `--http`. HTTPS is preferred when 443 is open.
 - TLS verification is on by default in the HTTP check; `--insecure`
@@ -108,7 +123,7 @@ Notes on behavior:
 |------|---------|
 | `0` | No check failed (warnings and skips are allowed) |
 | `1` | At least one check failed |
-| `2` | Usage error (bad target, bad ports, bad timeout) |
+| `2` | Usage error (bad target, bad ports, bad timeout, unknown `--only` check) |
 
 That makes NetDiag usable in scripts and monitoring checks, not just
 by eye.
@@ -116,8 +131,11 @@ by eye.
 ## JSON output
 
 `--format json` prints the full structured report: target, timestamp,
-per-check status/detail/data, verdict and exit code. Handy for
-attaching to a ticket or feeding into another tool.
+per-check status/detail/data, verdict and exit code. With `--only`,
+`checks` holds just the selected checks and the `only` field lists
+them (`null` on a full run), so a filtered report cannot be mistaken
+for a complete one. Handy for attaching to a ticket or feeding into
+another tool.
 
 ## Development
 
@@ -128,7 +146,8 @@ external network needed):
 python -m unittest discover -s tests -v
 ```
 
-Tests cover port parsing (including the 1024-port cap), target
+Tests cover port parsing (including the 1024-port cap), `--only`
+selection/validation and its verdict/exit-code/JSON behavior, target
 validation, ping output parsing (Linux/macOS/Windows formats), DNS
 skip/failure paths, TCP open/closed against a local server, HTTP
 status/redirects/redirect-loops/malformed-redirect handling,

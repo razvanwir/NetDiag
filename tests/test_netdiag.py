@@ -461,6 +461,220 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(report["exit_code"], 0)
 
 
+class OnlyTests(unittest.TestCase):
+    """--only: run just the named checks, verdict from those alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    @staticmethod
+    def _free_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _names(report):
+        return [c["check"] for c in report["checks"]]
+
+    def test_parse_only_canonical_order_dedupe_and_case(self):
+        self.assertEqual(netdiag.parse_only("tcp, DNS ,tcp"),
+                         ["dns", "tcp"])
+        self.assertEqual(netdiag.parse_only("local"), ["local"])
+        self.assertEqual(
+            netdiag.parse_only("tls,http,tcp,ping,dns,local"),
+            list(netdiag.CHECK_NAMES))
+
+    def test_parse_only_unknown_name_is_clear(self):
+        with self.assertRaises(argparse.ArgumentTypeError) as ctx:
+            netdiag.parse_only("dns,bogus")
+        message = str(ctx.exception)
+        self.assertIn("Unknown check 'bogus'", message)
+        self.assertIn("Valid checks:", message)
+        for name in netdiag.CHECK_NAMES:
+            self.assertIn(name, message)
+
+    def test_parse_only_empty_is_clear(self):
+        for bad in ("", " ", ",", " , "):
+            with self.assertRaises(argparse.ArgumentTypeError,
+                                   msg=repr(bad)) as ctx:
+                netdiag.parse_only(bad)
+            self.assertIn("Valid checks:", str(ctx.exception))
+
+    def test_main_unknown_only_exits_two_with_message(self):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                netdiag.main(["127.0.0.1", "--only", "dns,bogus"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("Unknown check 'bogus'", stderr.getvalue())
+        self.assertIn("Valid checks:", stderr.getvalue())
+
+    def test_run_diagnostics_rejects_bad_only(self):
+        for bad in (["bogus"], [], ["dns", "nope"]):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                netdiag.run_diagnostics(
+                    "127.0.0.1", [80], timeout=0.5, only=bad)
+
+    def test_only_local_runs_nothing_else(self):
+        others = ("check_dns", "check_ping", "check_tcp",
+                   "check_http", "check_tls")
+        with mock.patch.object(
+                netdiag, "check_local",
+                return_value=netdiag.result("local", "ok", "host x")), \
+                mock.patch.multiple(netdiag, **{
+                    name: mock.DEFAULT for name in others}) as mocks:
+            report = netdiag.run_diagnostics(
+                "127.0.0.1", [80, 443], timeout=0.5, only=["local"])
+        self.assertEqual(self._names(report), ["local"])
+        self.assertEqual(report["only"], ["local"])
+        self.assertEqual(report["exit_code"], 0)
+        self.assertIn("selected checks passed (local)",
+                      report["verdict"])
+        for name in others:
+            mocks[name].assert_not_called()
+
+    def test_only_dns_verdict_ignores_unrun_tcp(self):
+        # Port 9 would fail the tcp check; it is not selected, so
+        # the run still passes on the dns skip alone.
+        report = netdiag.run_diagnostics(
+            "127.0.0.1", [9], timeout=0.5, only=["dns"])
+        self.assertEqual(self._names(report), ["dns"])
+        self.assertEqual(report["checks"][0]["status"], "skip")
+        self.assertEqual(report["exit_code"], 0)
+        self.assertIn("selected checks passed (dns)",
+                      report["verdict"])
+
+    def test_only_tcp_closed_port_fails_alone(self):
+        report = netdiag.run_diagnostics(
+            "127.0.0.1", [self._free_port()], timeout=0.5,
+            only=["tcp"])
+        self.assertEqual(self._names(report), ["tcp"])
+        self.assertEqual(report["checks"][0]["status"], "fail")
+        self.assertEqual(report["exit_code"], 1)
+        self.assertIn("tcp", report["verdict"])
+
+    def test_only_dns_unresolvable_fails_alone(self):
+        with mock.patch.object(
+                netdiag.socket, "getaddrinfo",
+                side_effect=socket.gaierror("Name or service not known")):
+            report = netdiag.run_diagnostics(
+                "no-such-host.invalid", [80, 443], timeout=0.5,
+                only=["dns"])
+        self.assertEqual(self._names(report), ["dns"])
+        self.assertEqual(report["exit_code"], 1)
+
+    def test_only_http_against_local_server(self):
+        # A single --ports value is the HTTP port to probe.
+        report = netdiag.run_diagnostics(
+            "127.0.0.1", [self.port], timeout=1, only=["http"])
+        self.assertEqual(self._names(report), ["http"])
+        self.assertEqual(report["checks"][0]["status"], "ok")
+        self.assertEqual(report["checks"][0]["data"]["status_code"],
+                         200)
+        self.assertEqual(report["exit_code"], 0)
+
+    def test_only_http_attempted_even_if_tcp_closed(self):
+        tcp_fail = netdiag.result("tcp", "fail", "80/closed",
+                                  ports=[], open_ports=[])
+        http_ok = netdiag.result("http", "ok", "HTTP 200")
+        with mock.patch.object(netdiag, "check_tcp",
+                               return_value=tcp_fail), \
+                mock.patch.object(netdiag, "check_http",
+                                  return_value=http_ok) as http_mock:
+            report = netdiag.run_diagnostics(
+                "127.0.0.1", [80], timeout=0.5, only=["tcp", "http"])
+        http_mock.assert_called_once()
+        self.assertEqual(http_mock.call_args[0][0],
+                         "http://127.0.0.1")
+        self.assertEqual(self._names(report), ["tcp", "http"])
+        # Verdict fails on tcp alone; http passing does not hide it.
+        self.assertEqual(report["exit_code"], 1)
+        self.assertIn("problem in: tcp", report["verdict"])
+
+    def test_only_tls_attempted_and_single_port_picked(self):
+        tls_ok = netdiag.result("tls", "ok", "Certificate valid")
+        with mock.patch.object(netdiag, "check_tls",
+                               return_value=tls_ok) as tls_mock:
+            report = netdiag.run_diagnostics(
+                "127.0.0.1", [8443], timeout=0.5, only=["tls"])
+            self.assertEqual(tls_mock.call_args[0][1], 8443)
+            netdiag.run_diagnostics(
+                "127.0.0.1", [80, 443], timeout=0.5, only=["tls"])
+            self.assertEqual(tls_mock.call_args[0][1], 443)
+        self.assertEqual(self._names(report), ["tls"])
+        self.assertEqual(report["exit_code"], 0)
+
+    def test_only_ping_with_no_ping_skips(self):
+        with mock.patch.object(netdiag, "check_ping") as ping_mock:
+            report = netdiag.run_diagnostics(
+                "127.0.0.1", [80], timeout=0.5, do_ping=False,
+                only=["ping"])
+        ping_mock.assert_not_called()
+        self.assertEqual(self._names(report), ["ping"])
+        self.assertEqual(report["checks"][0]["status"], "skip")
+        self.assertEqual(report["exit_code"], 0)
+
+    def test_only_excludes_http_despite_force_http(self):
+        with mock.patch.object(netdiag, "check_http") as http_mock:
+            report = netdiag.run_diagnostics(
+                "127.0.0.1", [80], timeout=0.5, force_http=True,
+                only=["dns"])
+        http_mock.assert_not_called()
+        self.assertEqual(self._names(report), ["dns"])
+
+    def test_main_only_with_json_format(self):
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout):
+            code = netdiag.main(["127.0.0.1", "--only", "dns",
+                                 "--format", "json"])
+        self.assertEqual(code, 0)
+        decoded = json.loads(stdout.getvalue())
+        self.assertEqual(decoded["version"], "0.1.3")
+        self.assertEqual(decoded["only"], ["dns"])
+        self.assertEqual([c["check"] for c in decoded["checks"]],
+                         ["dns"])
+        self.assertIn("selected checks passed", decoded["verdict"])
+
+    def test_main_only_text_report(self):
+        stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", stdout):
+            code = netdiag.main(["127.0.0.1", "--only", "local",
+                                 "--no-banner"])
+        self.assertEqual(code, 0)
+        out = stdout.getvalue()
+        self.assertIn("LOCAL", out)
+        self.assertNotIn("DNS    ", out)
+        self.assertIn("selected checks passed (local)", out)
+
+    def test_verdict_wording_for_subset_and_full_selection(self):
+        ok = netdiag.result("dns", "ok", "resolved")
+        text, code = netdiag.verdict([ok], only=["dns"])
+        self.assertEqual(code, 0)
+        self.assertIn("selected checks passed (dns)", text)
+        text, code = netdiag.verdict(
+            [ok], only=list(netdiag.CHECK_NAMES))
+        self.assertEqual(code, 0)
+        self.assertIn("all checks passed", text)
+
+    def test_default_run_still_all_checks(self):
+        report = netdiag.run_diagnostics(
+            "127.0.0.1", [9], timeout=0.5, do_ping=False)
+        self.assertIsNone(report["only"])
+        self.assertEqual(self._names(report),
+                         list(netdiag.CHECK_NAMES))
+
+
 class _FakeStream:
     """Writable stream with a controllable isatty()/encoding."""
 
