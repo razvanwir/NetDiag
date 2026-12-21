@@ -1,6 +1,10 @@
-# NetDiag 🩺
+<p align="center"><img src="docs/banner.svg" alt="NetDiag" width="100%"></p>
+
+# NetDiag
 
 > One command, one network diagnostic report you can paste into a ticket.
+
+![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=4dd0e1) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/NetDiag/actions/workflows/tests.yml/badge.svg?style=flat-square)
 
 NetDiag checks a target host the way an L1 support tech would:
 DNS resolution, ping, TCP ports, HTTP/HTTPS, TLS certificate and
