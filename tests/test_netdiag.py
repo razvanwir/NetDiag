@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -640,7 +641,7 @@ class OnlyTests(unittest.TestCase):
                                  "--format", "json"])
         self.assertEqual(code, 0)
         decoded = json.loads(stdout.getvalue())
-        self.assertEqual(decoded["version"], "0.1.3")
+        self.assertEqual(decoded["version"], "0.2.0")
         self.assertEqual(decoded["only"], ["dns"])
         self.assertEqual([c["check"] for c in decoded["checks"]],
                          ["dns"])
@@ -826,6 +827,71 @@ class TerminalUiTests(unittest.TestCase):
         self.assertIn("\x1b[31m✗\x1b[0m", text)
         self.assertIn("Verdict:", text)
         self.assertIn("FAIL", text)
+
+
+
+class QuietTests(unittest.TestCase):
+    def test_quiet_shows_only_warn_fail_and_verdict(self):
+        text = netdiag.format_text(_sample_report(), quiet=True)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)  # ping warn, tcp fail, verdict
+        self.assertIn("PING", lines[0])
+        self.assertIn("TCP", lines[1])
+        self.assertTrue(lines[2].startswith("Verdict: FAIL"))
+        self.assertNotIn("LOCAL", text)
+        self.assertNotIn("NetDiag report", text)
+
+    def test_quiet_clean_run_is_one_line(self):
+        checks = [netdiag.result("dns", "ok", "fine"),
+                  netdiag.result("tcp", "ok", "open")]
+        text, code = netdiag.verdict(checks)
+        report = {"target": "example.com", "timestamp": "t",
+                  "checks": checks, "verdict": text, "exit_code": code}
+        out = netdiag.format_text(report, quiet=True)
+        self.assertEqual(out, "Verdict: OK \u2014 all checks passed")
+
+    def test_main_quiet_suppresses_banner_and_report(self):
+        stream = _FakeStream(tty=True)
+        with mock.patch.object(netdiag, "run_diagnostics",
+                               return_value=_sample_report()), \
+                mock.patch.object(sys, "stdout", stream), \
+                mock.patch.dict(os.environ, {}, clear=True):
+            code = netdiag.main(["127.0.0.1", "--quiet"])
+        out = stream.getvalue()
+        self.assertEqual(code, 1)
+        self.assertNotIn(netdiag._BANNER_LINES[1], out)
+        self.assertNotIn("NetDiag report", out)
+        self.assertIn("Verdict:", out)
+
+
+class ParallelTcpTests(unittest.TestCase):
+    def test_ports_checked_concurrently_in_order(self):
+        ports = list(range(2000, 2012))
+        lock = threading.Lock()
+        active = peak = 0
+
+        def slow_port(host, port, timeout=2.0):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            # Later ports finish first; order must still hold.
+            time.sleep(0.02 * (2012 - port) / 12)
+            with lock:
+                active -= 1
+            return {"port": port, "state": "closed",
+                    "connect_ms": None}
+
+        start = time.perf_counter()
+        with mock.patch.object(netdiag, "check_tcp_port", slow_port):
+            check = netdiag.check_tcp("127.0.0.1", ports, timeout=2)
+        elapsed = time.perf_counter() - start
+        self.assertEqual([e["port"] for e in check["data"]["ports"]],
+                         ports)
+        self.assertGreater(peak, 1)
+        # Sequential would take ~0.13s of sleeps alone.
+        self.assertLess(elapsed, 0.1)
+        self.assertEqual(check["status"], "fail")
 
 
 if __name__ == "__main__":

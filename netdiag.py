@@ -10,6 +10,7 @@ Standard library only. Run `netdiag --help` to get started.
 """
 
 import argparse
+import concurrent.futures
 import http.client
 import ipaddress
 import json
@@ -24,13 +25,13 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 # Certificate is flagged as expiring soon below this many days.
 CERT_WARN_DAYS = 30
 MAX_REDIRECTS = 5
-# Sequential connect checks: more ports than this would take so long
-# (and parse so slowly) that it is a usage error, not a diagnostic.
+# Connect checks run concurrently (bounded, see check_tcp), but more
+# ports than this is still a usage error, not a diagnostic.
 MAX_PORTS = 1024
 
 
@@ -295,8 +296,25 @@ def check_tcp_port(host: str, port: int, timeout: float = 2.0) -> dict:
                 "error": str(e)}
 
 
+# Bounded so a 1024-port range cannot open 1024 sockets at once,
+# wide enough that filtered ports (full timeout each) overlap.
+TCP_WORKERS = 32
+
+
 def check_tcp(host: str, ports: list[int], timeout: float = 2.0) -> dict:
-    entries = [check_tcp_port(host, port, timeout) for port in ports]
+    """Connect-check every port concurrently, results in port order.
+
+    Sequentially, N filtered ports cost N x timeout; in parallel the
+    whole list costs about one timeout per TCP_WORKERS batch.
+    """
+    if len(ports) <= 1:
+        entries = [check_tcp_port(host, port, timeout) for port in ports]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(TCP_WORKERS, len(ports))) as pool:
+            # map preserves input order, whatever finishes first.
+            entries = list(pool.map(
+                lambda port: check_tcp_port(host, port, timeout), ports))
     open_ports = [e["port"] for e in entries if e["state"] == "open"]
     summary = ", ".join(
         f"{e['port']}/{e['state']}"
@@ -759,8 +777,7 @@ def should_show_banner(stream=None, *, output_format: str = "text",
     Suppressed when stdout is piped/redirected, the format is not
     text (JSON), --no-banner/quiet is set, or NO_COLOR is present in
     the environment (any value, including empty, per no-color.org).
-    There is no --quiet CLI flag today; the parameter keeps the rule
-    in one place if one is added.
+    --quiet suppresses the banner along with the full report.
     """
     if no_banner or quiet or output_format != "text":
         return False
@@ -824,22 +841,27 @@ def render_banner(*, color: bool = False) -> str:
 
 
 def format_text(report: dict, *, color: bool = False,
-                ascii_only: bool = False) -> str:
+                ascii_only: bool = False, quiet: bool = False) -> str:
     """Plain-text report: aligned check table, paste-safe by default.
 
     Colour and box-drawing are opt-in via the caller (main decides
     from the actual stream); the default output has no escapes.
     With ascii_only, symbols/separators use ASCII fallbacks and any
     other non-ASCII characters are replaced, so the result always
-    encodes on a legacy code page.
+    encodes on a legacy code page. With quiet (--quiet), only the
+    warn/fail lines and the verdict print: the part a script or a
+    monitoring check actually reads. A clean run is one line.
     """
     separator = ("-" if ascii_only else "─") * 60
     header = (f"NetDiag report for {report['target']} "
               f"({report['timestamp']})")
     if color:
         header = f"\x1b[1m{header}{_RESET}"
-    lines = [header, separator]
-    for check in report["checks"]:
+    lines = [] if quiet else [header, separator]
+    shown = ([c for c in report["checks"]
+              if c["status"] in ("warn", "fail")] if quiet
+             else report["checks"])
+    for check in shown:
         symbol, fallback, colour = _STATUS_STYLE.get(
             check["status"], ("?", "?", "0"))
         if ascii_only:
@@ -852,7 +874,8 @@ def format_text(report: dict, *, color: bool = False,
             status = f"{status:<4}"
         lines.append(f" {symbol}  {check['check'].upper():<6} "
                      f"{status}  {check['detail']}")
-    lines.append(separator)
+    if not quiet:
+        lines.append(separator)
     verdict_line = f"Verdict: {report['verdict']}"
     if color:
         statuses = {c["status"] for c in report["checks"]}
@@ -1017,6 +1040,10 @@ def main(argv: list[str] | None = None) -> int:
                              "HTTP check")
     parser.add_argument("--no-ping", action="store_true",
                         help="Skip the ICMP ping check")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Print only warn/fail check lines and the "
+                             "verdict (no banner, no full report); "
+                             "JSON output is unaffected")
     parser.add_argument("--no-banner", action="store_true",
                         help="Do not show the ASCII banner on "
                              "interactive runs (it is already hidden "
@@ -1041,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
         color = False
     if should_show_banner(sys.stdout, output_format=args.format,
                           no_banner=args.no_banner,
-                          quiet=getattr(args, "quiet", False)):
+                          quiet=args.quiet):
         print(render_banner(color=color))
         print()
 
@@ -1053,7 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(format_text(
-            report, color=color,
+            report, color=color, quiet=args.quiet,
             ascii_only=not _stream_supports_unicode(sys.stdout)))
     return report["exit_code"]
 

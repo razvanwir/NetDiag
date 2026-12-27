@@ -46,6 +46,7 @@ netdiag example.com --no-ping           # skip ICMP (e.g. blocked network)
 netdiag example.com --insecure          # inspect a bad/self-signed cert
 netdiag example.com --timeout 5         # slower links
 netdiag example.com --no-banner         # hide the ASCII banner
+netdiag example.com --quiet             # only warn/fail lines + verdict
 ```
 
 On an interactive terminal NetDiag shows a small ASCII banner and
@@ -64,7 +65,7 @@ are used instead.
 /    / / -_)/ __/ // // / / _ `/ / _ `/
 /_/|_/ \___//__//___//_/   \__,_/ \__, /
                                   /___/
-  network diagnostics for L1 tickets - v0.1.3
+  network diagnostics for L1 tickets - v0.2.0
 
 NetDiag report for example.com (2026-12-20T08:40:00+00:00)
 ────────────────────────────────────────────────────────────
@@ -109,6 +110,13 @@ Notes on behavior:
   skips it so you can still inspect a broken certificate. The `tls`
   check itself always inspects the presented certificate, including
   expired or self-signed ones.
+- `--quiet` prints only the `warn`/`fail` check lines and the verdict
+  (a clean run is a single line), with no banner — handy in scripts and
+  monitoring checks. JSON output is unaffected; the exit code still
+  says whether anything failed.
+- TCP ports are connect-checked concurrently (bounded), so a list of
+  filtered ports costs about one timeout per batch instead of one
+  timeout per port. Results keep the order you gave them.
 - TCP checks connect to the first resolved address, so a DNS problem
   shows up once, in the `dns` line, instead of polluting every check.
   The TLS check still sends the hostname as SNI, so virtual hosts
