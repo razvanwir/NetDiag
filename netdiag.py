@@ -25,7 +25,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse, urlunparse
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 # Certificate is flagged as expiring soon below this many days.
 CERT_WARN_DAYS = 30
@@ -236,6 +236,10 @@ def check_ping(target: str, timeout: float = 2.0, count: int = 3) -> dict:
     if platform.system() == "Windows":
         cmd = ["ping", "-n", str(count), "-w", str(int(timeout * 1000)),
                target]
+    elif platform.system() == "Darwin":
+        # macOS ping -W is milliseconds, unlike iputils seconds.
+        cmd = ["ping", "-c", str(count), "-W",
+               str(max(1, int(timeout * 1000))), target]
     else:
         cmd = ["ping", "-c", str(count), "-W", str(max(1, int(timeout))),
                target]
@@ -445,6 +449,16 @@ def check_http(url: str, timeout: float = 5.0,
 
 # ---------------------------------------------------------------- TLS
 
+def _parse_cert_time(value: str) -> datetime | None:
+    """OpenSSL cert time ('Dec 20 10:00:00 2027 GMT') -> aware UTC."""
+    try:
+        moment = datetime.strptime(
+            " ".join(value.split()), "%b %d %H:%M:%S %Y %Z")
+    except (ValueError, AttributeError):
+        return None
+    return moment.replace(tzinfo=timezone.utc)
+
+
 def cert_days_remaining(not_after: str,
                         now: datetime | None = None) -> int | None:
     """Days until expiry from an OpenSSL notAfter string.
@@ -452,12 +466,9 @@ def cert_days_remaining(not_after: str,
     Format example: 'Dec 20 10:00:00 2027 GMT'. Returns None if the
     date cannot be parsed.
     """
-    try:
-        expiry = datetime.strptime(
-            " ".join(not_after.split()), "%b %d %H:%M:%S %Y %Z")
-    except (ValueError, AttributeError):
+    expiry = _parse_cert_time(not_after)
+    if expiry is None:
         return None
-    expiry = expiry.replace(tzinfo=timezone.utc)
     now = now or datetime.now(timezone.utc)
     return (expiry - now).days
 
@@ -636,11 +647,20 @@ def check_tls(host: str, port: int = 443, timeout: float = 5.0,
                       "certificate details")
     issuer = _name_to_string(cert.get("issuer"))
     subject = _name_to_string(cert.get("subject"))
+    not_before = cert.get("notBefore", "")
     not_after = cert.get("notAfter", "")
     days = cert_days_remaining(not_after)
     data = {"issuer": issuer, "subject": subject,
+            "valid_from": not_before,
             "expires": not_after, "days_remaining": days,
             "tls_version": version}
+    starts = _parse_cert_time(not_before)
+    if starts is not None and starts > datetime.now(timezone.utc):
+        # A cert that is not valid yet fails verification just like
+        # an expired one; reporting only days-to-expiry hid that.
+        return result("tls", "fail",
+                      f"Certificate is not valid until {not_before}",
+                      **data)
     if days is None:
         return result("tls", "warn",
                       f"Certificate expiry could not be parsed "
@@ -1024,7 +1044,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=2.0,
                         help="Per-check timeout in seconds (0.1-60, "
                              "default 2; HTTP/TLS use at least 5)")
-    parser.add_argument("--format", choices=["text", "json"],
+    parser.add_argument("--format", type=str.lower,
+                        choices=["text", "json"],
                         default="text", help="Output format")
     parser.add_argument("--only", type=parse_only, default=None,
                         metavar="CHECKS",

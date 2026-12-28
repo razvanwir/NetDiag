@@ -641,7 +641,7 @@ class OnlyTests(unittest.TestCase):
                                  "--format", "json"])
         self.assertEqual(code, 0)
         decoded = json.loads(stdout.getvalue())
-        self.assertEqual(decoded["version"], "0.2.0")
+        self.assertEqual(decoded["version"], netdiag.__version__)
         self.assertEqual(decoded["only"], ["dns"])
         self.assertEqual([c["check"] for c in decoded["checks"]],
                          ["dns"])
@@ -896,3 +896,47 @@ class ParallelTcpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Regressions from the 2026-12-28 audit."""
+
+    def test_check_tls_not_yet_valid_cert_fails(self):
+        future = (datetime.now(timezone.utc) + timedelta(days=30))
+        cert = {
+            "issuer": ((("commonName", "Lab CA"),),),
+            "subject": ((("commonName", "lab.example"),),),
+            "notBefore": future.strftime("%b %d %H:%M:%S %Y GMT"),
+            "notAfter": (future + timedelta(days=365)).strftime(
+                "%b %d %H:%M:%S %Y GMT"),
+        }
+        tls = mock.MagicMock()
+        tls.getpeercert.return_value = cert
+        tls.version.return_value = "TLSv1.3"
+        context = mock.MagicMock()
+        context.wrap_socket.return_value.__enter__.return_value = tls
+        with mock.patch.object(netdiag.ssl, "create_default_context",
+                               return_value=context), \
+                mock.patch.object(netdiag.socket, "create_connection"):
+            check = netdiag.check_tls("127.0.0.1", 443, timeout=1)
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("not valid until", check["detail"])
+
+    def test_macos_ping_wait_is_milliseconds(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return mock.Mock(
+                stdout="3 packets transmitted, 3 received, "
+                       "0% packet loss\n"
+                       "round-trip min/avg/max = 1.0/2.0/3.0 ms",
+                stderr="")
+
+        with mock.patch.object(netdiag.platform, "system",
+                               return_value="Darwin"), \
+                mock.patch.object(netdiag.subprocess, "run",
+                                  side_effect=fake_run):
+            netdiag.check_ping("192.0.2.1", timeout=2.0)
+        self.assertEqual(captured["cmd"][:5],
+                         ["ping", "-c", "3", "-W", "2000"])

@@ -4,7 +4,7 @@
 
 > One command, one network diagnostic report you can paste into a ticket.
 
-![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=4dd0e1) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square) ![tests](https://github.com/razvanwir/NetDiag/actions/workflows/tests.yml/badge.svg?style=flat-square)
+![stack](https://img.shields.io/badge/python-3.12%2B-0a0f0d?style=flat-square&logo=python&logoColor=4dd0e1) ![license](https://img.shields.io/badge/license-MIT-0a0f0d?style=flat-square)
 
 NetDiag checks a target host the way an L1 support tech would:
 DNS resolution, ping, TCP ports, HTTP/HTTPS, TLS certificate and
@@ -65,16 +65,16 @@ are used instead.
 /    / / -_)/ __/ // // / / _ `/ / _ `/
 /_/|_/ \___//__//___//_/   \__,_/ \__, /
                                   /___/
-  network diagnostics for L1 tickets - v0.2.0
+  network diagnostics for L1 tickets - v0.2.1
 
 NetDiag report for example.com (2026-12-20T08:40:00+00:00)
 ────────────────────────────────────────────────────────────
  ✓  LOCAL  ok    host DESKTOP-01, local IP 192.0.2.50, gateway 192.0.2.1
- ✓  DNS    ok    Resolved to 93.184.215.14 in 12.4 ms
+ ✓  DNS    ok    Resolved to 192.0.2.10 in 12.4 ms
  ✓  PING   ok    0% packet loss, avg RTT 18 ms
  ✓  TCP    ok    80/open (19.2 ms), 443/open (18.7 ms)
- ✓  HTTP   ok    HTTP 200 in 142.0 ms, Server: ECS (dcb/7F84)
- ✓  TLS    ok    Certificate valid for 210 more day(s), expires Jun 18 23:59:59 2027 GMT
+ ✓  HTTP   ok    HTTP 200 in 142.0 ms, Server: nginx
+ ✓  TLS    ok    Certificate valid for 180 more day(s), expires Jun 18 23:59:59 2027 GMT
 ────────────────────────────────────────────────────────────
 Verdict: OK — all checks passed
 ```
@@ -162,6 +162,24 @@ status/redirects/redirect-loops/malformed-redirect handling,
 certificate DER decoding and expiry math, verdict/exit-code logic,
 the JSON report shape, and banner/colour suppression (piped output,
 JSON, `--no-banner`, `NO_COLOR`) with the ASCII symbol fallback.
+
+## Limits
+
+- TCP/TLS connect to the first resolved address, so a broken first
+  AAAA record can fail checks that a later address would pass; the
+  `dns` line lists every address so the ticket shows it.
+- Ping uses the system `ping` binary and parses its output;
+  localized output may leave loss/RTT unparsed, and ICMP-blocked
+  networks report ping failure even when the host is up.
+- The local gateway on Windows is read from `ipconfig` output and
+  can be missing on localized Windows; the local IP is the route
+  source address (a UDP `connect`, no packet is sent).
+- The HTTP check sends a real `GET` (not `HEAD`) and follows up to
+  5 redirects; the final URL, including its query string, is part
+  of the report.
+- Verified on Linux; Windows paths (ping flags, gateway parsing,
+  ANSI console) are unit-tested but not yet run on a live Windows
+  host.
 
 ## License
 
